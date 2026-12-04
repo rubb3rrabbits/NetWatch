@@ -1,0 +1,96 @@
+================================================================================
+                        NETWATCH — PROJECT NOTES & PLAN
+================================================================================
+
+
+1. TECH STACK (Lightweight & Linux-Native)
+--------------------------------------------------------------------------------
+  - Packet Capture:     Python 3 + scapy
+                        Rapid prototyping & Ethernet/IP/TCP/ARP header parsing.
+  - Storage:            sqlite3 (built into Python)
+                        Zero server overhead, easy to query.
+  - Service Management: systemd
+                        Runs the sniffer as a Debian background daemon and
+                        auto-restarts on boot/crash.
+  - Alerting:           ntfy.sh (or self-hosted ntfy container) + requests/httpx
+                        Instant Android push notifications via the ntfy app—no
+                        SMTP server or paid SMS API needed.
+  - Testing Tools:      nmap & arpspoof (from dsniff)
+                        Run from a local KVM/Multipass VM or Android via Termux.
+
+
+2. PROJECT DIRECTORY STRUCTURE
+--------------------------------------------------------------------------------
+Keep the sniffer daemon separate from any future web dashboard so the core
+security tool stays stable:
+
+  netwatch/
+  ├── config.py           # Interface, thresholds, trusted MACs, ntfy topic
+  ├── database.py         # SQLite schema init & alert logging helpers
+  ├── detectors.py        # Detection logic (port scan, ARP spoof, new device)
+  ├── sniffer.py          # Main Scapy packet loop & packet dispatcher
+  ├── dashboard.py        # (Phase 4) Lightweight Flask/FastAPI read-only viewer
+  ├── netwatch.service    # systemd unit file for background execution
+  └── requirements.txt    # scapy, httpx, fastapi, uvicorn
+
+
+3. CORE DETECTION LOGIC
+--------------------------------------------------------------------------------
+To avoid flooding SQLite with noise, detectors.py maintains small in-memory
+sliding windows (collections.deque / defaultdict) and only writes to the
+database when a threshold is crossed.
+
+  [A] Port Scan Detector (SYN / Null / Xmas Scans)
+      - Track:   Incoming TCP packets where SYN=1, ACK=0 (or abnormal flags),
+                 grouped by source_ip.
+      - State:   List of (timestamp, dst_port) tuples per source IP.
+      - Trigger: 15+ distinct ports from a single IP within 10 seconds.
+      - Action:  Fire alert + apply a 5-minute cooldown per IP.
+
+  [B] ARP Spoofing / MITM Detector
+      - State:   ip_to_mac dict mapping local IPs to known MACs (pre-seeded
+                 with the router's gateway IP/MAC in config.py).
+      - Trigger: Inspect every ARP "is-at" (op=2) packet; alert if a known IP
+                 suddenly claims a different MAC address.
+      - Action:  Fire high-priority ARP spoofing alert.
+
+  [C] New Device on LAN Detector
+      - State:   known_devices table in SQLite
+                 (mac_address, ip_address, first_seen, last_seen).
+      - Trigger: Unseen MAC address sends DHCP or ARP traffic on the subnet.
+      - Action:  Log to SQLite + send low-priority heads-up notification.
+
+
+4. STEP-BY-STEP BUILD MILESTONES
+--------------------------------------------------------------------------------
+
+  Milestone 1: Packet Sniffing & SQLite Logging
+    [ ] Find active Debian network interface (`ip a`, likely enp0s25 or eno1).
+    [ ] Build database.py with an `alerts` table:
+        (id, timestamp, alert_type, severity, source_ip, source_mac, details)
+    [ ] Write a basic sniffer.py using:
+        scapy.sniff(iface=INTERFACE, prn=process_packet, store=0)
+        Print TCP SYN packets and ARP replies to verify raw socket capture
+        (requires sudo or CAP_NET_RAW).
+
+  Milestone 2: Detection Rules & Cooldowns
+    [ ] Implement the sliding-window port scan tracker and ARP table watcher
+        in detectors.py.
+    [ ] Test safely from a VM or Termux:
+        nmap -sS -p 1-100 <your-debian-ip>
+        Verify the script catches the scan and writes one clean row to SQLite.
+
+  Milestone 3: Push Alerts & systemd Daemonization
+    [ ] Wire up ntfy push notifications in config.py via HTTP POST whenever a
+        new alert is saved.
+    [ ] Create /etc/systemd/system/netwatch.service so Debian starts the
+        sniffer at boot and restarts it on crash.
+    [ ] Blog Post #1 Opportunity (rubb3rrabbits.github.io):
+        Title: "Building a Lightweight Network IDS in Python on Debian"
+        Include: architecture diagram, Scapy packet parsing snippet, and a
+        screenshot of the nmap test catching the scan.
+
+  Milestone 4 (Stretch): Local Read-Only Web UI
+    [ ] Add dashboard.py using FastAPI + a single HTML template (or HTMX).
+    [ ] Bind strictly to your Tailscale IP (100.x.y.z:8080) to view recent
+        alerts and known LAN devices from your phone without public exposure.
